@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Multi-language code graph builder for Memory Bank (orchestrator).
+
+Usage:
+    mb-codegraph.py [--dry-run|--apply] [--cochange] [mb_path] [src_root]
+
+Walks ``src_root`` and extracts functions/classes/imports/calls/inherits,
+builds a graph, writes outputs (``--apply`` only):
+
+  * ``<mb>/codebase/graph.json`` — JSON Lines (one node/edge per line)
+  * ``<mb>/codebase/god-nodes.md`` — degree-ranked hubs + analytics
+  * ``<mb>/codebase/.cache/<file-slug>.json`` — per-file SHA256 → parsed entities
+
+Extraction engines live in the ``memory_bank_skill`` package:
+  * ``codegraph_python``      — Python via stdlib ``ast`` (always on)
+  * ``codegraph_treesitter``  — Go/JS/TS/Rust/Java via tree-sitter (opt-in extras)
+  * ``codegraph_analytics``   — degree split, communities, betweenness, render
+  * ``codegraph_cochange``    — git co-change file edges (opt-in via ``--cochange``)
+
+Incremental: files whose SHA256 matches cache are skipped (summary reports
+``reparsed=N cached=M``). Default output (no extra flags) is byte-identical
+across releases — every new capability is opt-in.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    from memory_bank_skill import codegraph_analytics as cga
+    from memory_bank_skill import codegraph_cochange as cgco
+    from memory_bank_skill import codegraph_python as cgpy
+    from memory_bank_skill import codegraph_questions as cgq
+    from memory_bank_skill import codegraph_treesitter as cgts
+    from memory_bank_skill._io import atomic_write
+    from memory_bank_skill.codegraph_common import rel, sha256
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from memory_bank_skill import codegraph_analytics as cga
+    from memory_bank_skill import codegraph_cochange as cgco
+    from memory_bank_skill import codegraph_python as cgpy
+    from memory_bank_skill import codegraph_questions as cgq
+    from memory_bank_skill import codegraph_treesitter as cgts
+    from memory_bank_skill._io import atomic_write
+    from memory_bank_skill.codegraph_common import rel, sha256
+
+# ── Back-compat re-exports (loaded via spec_from_file_location in tests) ──
+parse_file = cgpy.parse_file
+HAS_TREE_SITTER = cgts.HAS_TREE_SITTER
+_get_ts_parser = cgts.get_ts_parser
+
+
+def _cache_slug(rel_path: str) -> str:
+    return sha256(rel_path)[:16]
+
+
+def _load_cache(cache_dir: Path, rel_path: str) -> dict[str, Any] | None:
+    cache_file = cache_dir / f"{_cache_slug(rel_path)}.json"
+    if not cache_file.exists():
+        return None
+    try:
+        return json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _save_cache(cache_dir: Path, rel_path: str, data: dict[str, Any]) -> None:
+    cache_file = cache_dir / f"{_cache_slug(rel_path)}.json"
+    atomic_write(cache_file, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _filter_gitignored(files: list[Path], src_root: Path) -> list[Path]:
+    """Drop files matched by .gitignore via `git check-ignore --stdin`.
+
+    Single git subprocess per call — accurate and fast. Graceful no-op when
+    src_root is outside a git repo, when git binary is missing, or on any
+    subprocess error. Files outside the discovered git toplevel are kept.
+    """
+    if not files:
+        return files
+    try:
+        toplevel = subprocess.run(
+            ["git", "-C", str(src_root), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if toplevel.returncode != 0:
+            return files
+        git_root = Path(toplevel.stdout.strip())
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        return files
+
+    rel_inputs: list[str] = []
+    for f in files:
+        try:
+            rel_inputs.append(str(f.resolve().relative_to(git_root.resolve())))
+        except ValueError:
+            rel_inputs.append("")  # outside git_root — kept unconditionally
+
+    payload = "\n".join(p for p in rel_inputs if p)
+    if not payload:
+        return files
+    try:
+        check = subprocess.run(
+            ["git", "-C", str(git_root), "check-ignore", "--stdin"],
+            input=payload, capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError, OSError):
+        return files
+
+    # `git check-ignore` exits 0 if any matched, 1 if none, 128 on error.
+    if check.returncode not in (0, 1):
+        return files
+
+    ignored = set(check.stdout.splitlines())
+    return [f for f, rel_path in zip(files, rel_inputs, strict=True)
+            if not rel_path or rel_path not in ignored]
+
+
+def build_graph(
+    src_root: Path,
+    cache_dir: Path | None = None,
+    include_docs: bool = False,
+) -> dict[str, Any]:
+    """Walk src_root, parse each supported file, aggregate nodes+edges.
+
+    If cache_dir provided: skip re-parse when file hash AND docs-mode match cache.
+    ``include_docs`` (opt-in) emits optional ``doc``/``signature`` node fields.
+    Returns aggregated {"nodes": [...], "edges": [...], "reparsed": N, "cached": M}.
+    """
+    all_nodes: list[dict[str, Any]] = []
+    all_edges: list[dict[str, Any]] = []
+    reparsed = 0
+    cached = 0
+
+    if not src_root.exists():
+        return {"nodes": [], "edges": [], "reparsed": 0, "cached": 0}
+
+    # Collect all files: Python via `ast` + tree-sitter-supported types if installed.
+    supported_exts = {".py"}
+    if cgts.HAS_TREE_SITTER:
+        supported_exts.update(cgts.LANG_CONFIG.keys())
+
+    all_source_files: list[Path] = []
+    for ext in sorted(supported_exts):
+        all_source_files.extend(src_root.rglob(f"*{ext}"))
+    all_source_files = sorted(set(all_source_files))
+    all_source_files = _filter_gitignored(all_source_files, src_root)
+
+    for src_file in all_source_files:
+        # Skip hidden dirs (like .venv, __pycache__, node_modules)
+        try:
+            parts = src_file.relative_to(src_root).parts
+        except ValueError:
+            continue
+        skip_dirs = {".venv", "__pycache__", "node_modules", ".git", "target", "dist", "build"}
+        if any(p.startswith(".") or p in skip_dirs for p in parts[:-1]):
+            continue
+
+        rel_path = rel(src_file, src_root)
+        ext = src_file.suffix.lower()
+        try:
+            if ext == ".py":
+                text = src_file.read_text(encoding="utf-8")
+                content_hash = sha256(text)
+            else:
+                content_hash = sha256(
+                    src_file.read_bytes().decode("utf-8", errors="replace")
+                )
+        except (OSError, UnicodeDecodeError):
+            continue
+
+        # Cache check (hash AND docs-mode must match, else re-parse)
+        if cache_dir is not None:
+            cached_data = _load_cache(cache_dir, rel_path)
+            if (cached_data and cached_data.get("hash") == content_hash
+                    and bool(cached_data.get("docs", False)) == include_docs):
+                all_nodes.extend(cached_data.get("nodes", []))
+                all_edges.extend(cached_data.get("edges", []))
+                cached += 1
+                continue
+
+        # Dispatch parser
+        try:
+            if ext == ".py":
+                result = cgpy.parse_file(src_file, src_root, include_docs=include_docs)
+            elif ext in cgts.LANG_CONFIG and cgts.HAS_TREE_SITTER:
+                lang_name, module_name = cgts.LANG_CONFIG[ext]
+                result = cgts.parse_ts_file(src_file, src_root, lang_name, module_name,
+                                            include_docs=include_docs)
+            else:
+                continue
+        except SyntaxError as e:
+            print(f"[warn] {rel_path}: syntax error skipped — {e.msg}", file=sys.stderr)
+            continue
+        except Exception as e:  # noqa: BLE001 — robust batch
+            print(f"[warn] {rel_path}: parse failed — {e}", file=sys.stderr)
+            continue
+
+        all_nodes.extend(result["nodes"])
+        all_edges.extend(result["edges"])
+        reparsed += 1
+
+        if cache_dir is not None:
+            result["docs"] = include_docs  # stamp docs-mode so a flag toggle re-parses
+            _save_cache(cache_dir, rel_path, result)
+
+    return {"nodes": all_nodes, "edges": all_edges, "reparsed": reparsed, "cached": cached}
+
+
+def _render_god_nodes(
+    graph: dict[str, Any],
+    communities: dict[str, int] | None = None,
+    betweenness: dict[str, float] | None = None,
+    cochange_edges: list[dict[str, Any]] | None = None,
+    questions: list[dict[str, Any]] | None = None,
+) -> str:
+    """Delegate to analytics renderer; append co-change / questions sections when present."""
+    body = cga.render_god_nodes_md(graph, communities, betweenness)
+    if cochange_edges:
+        body = body.rstrip("\n") + "\n\n" + cgco.render_cochange_section(cochange_edges) + "\n"
+    if questions:
+        body = body.rstrip("\n") + "\n\n" + cgq.render_questions_md(questions) + "\n"
+    return body
+
+
+def _write_graph_jsonl(
+    graph: dict[str, Any],
+    target: Path,
+    communities: dict[str, int] | None = None,
+) -> None:
+    communities = communities or {}
+    lines: list[str] = []
+    for n in graph["nodes"]:
+        record = {"type": "node", **n}
+        cid = communities.get(n.get("file", ""))
+        if cid is not None:
+            record["community"] = cid
+        lines.append(json.dumps(record, ensure_ascii=False))
+    for e in graph["edges"]:
+        lines.append(json.dumps({"type": "edge", **e}, ensure_ascii=False))
+    atomic_write(target, "\n".join(lines) + "\n")
+
+
+def run(
+    *,
+    mb_path: str,
+    src_root: str,
+    mode: str = "dry-run",
+    cochange: bool = False,
+    questions: bool = False,
+    docs: bool = False,
+) -> dict[str, Any]:
+    """Build graph, optionally write outputs. Returns summary dict.
+
+    ``docs`` (opt-in) enriches function/class/module nodes with ``doc``/``signature``.
+    """
+    mb = Path(mb_path)
+    src = Path(src_root)
+    if not mb.is_dir():
+        raise FileNotFoundError(f"mb_path not found: {mb}")
+    if not src.is_dir():
+        raise FileNotFoundError(f"src_root not found: {src}")
+
+    codebase = mb / "codebase"
+    codebase.mkdir(exist_ok=True)
+    cache_dir = codebase / ".cache" if mode == "apply" else None
+    if cache_dir is not None:
+        cache_dir.mkdir(exist_ok=True)
+
+    graph = build_graph(src, cache_dir, include_docs=docs)
+    node_count = len(graph["nodes"])
+    edge_count = len(graph["edges"])
+
+    summary = {
+        "nodes": node_count,
+        "edges": edge_count,
+        "reparsed": graph.get("reparsed", 0),
+        "cached": graph.get("cached", 0),
+        "mode": mode,
+    }
+
+    print(f"nodes={node_count}")
+    print(f"edges={edge_count}")
+    print(f"reparsed={summary['reparsed']}")
+    print(f"cached={summary['cached']}")
+    print(f"mode={mode}")
+
+    if mode != "apply":
+        return summary
+
+    # Opt-in: append git co-change file edges (deterministic, $0). Default off
+    # keeps graph.json byte-identical.
+    cochange_edges: list[dict[str, Any]] = []
+    if cochange:
+        known_files = {n["file"] for n in graph["nodes"] if n.get("file")}
+        cochange_edges = cgco.co_change_edges(src, known_files)
+        graph["edges"].extend(cochange_edges)
+        summary["cochange_edges"] = len(cochange_edges)
+        print(f"cochange_edges={len(cochange_edges)}")
+
+    communities = cga.detect_communities(graph)
+    betweenness = cga.file_betweenness(graph)
+    community_count = len(set(communities.values())) if communities else 0
+    summary["communities"] = community_count
+    print(f"communities={community_count}")
+
+    # Opt-in: deterministic suggested questions ($0). Default off keeps god-nodes.md
+    # byte-identical.
+    suggested: list[dict[str, Any]] | None = None
+    if questions:
+        suggested = cgq.suggest_questions(graph, communities=communities, betweenness=betweenness)
+        summary["questions"] = len(suggested)
+        print(f"questions={len(suggested)}")
+
+    _write_graph_jsonl(graph, codebase / "graph.json", communities)
+    atomic_write(codebase / "god-nodes.md",
+                 _render_god_nodes(graph, communities, betweenness, cochange_edges, suggested))
+
+    return summary
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Code graph builder for Memory Bank")
+    parser.add_argument("--apply", action="store_true",
+                        help="Write graph.json + god-nodes.md (default: dry-run)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Stdout summary only (default)")
+    parser.add_argument("--cochange", action="store_true",
+                        help="Add git co-change file edges (opt-in; requires --apply)")
+    parser.add_argument("--questions", action="store_true",
+                        help="Append deterministic suggested questions to god-nodes.md "
+                             "(opt-in; requires --apply)")
+    parser.add_argument("--docs", action="store_true",
+                        help="Enrich nodes with doc/signature for richer semantic search "
+                             "(opt-in; changes graph.json — clears nothing, re-parses on toggle)")
+    parser.add_argument("mb_path", nargs="?", default=".memory-bank")
+    parser.add_argument("src_root", nargs="?", default=".")
+    args = parser.parse_args(argv[1:])
+
+    mode = "apply" if args.apply else "dry-run"
+    try:
+        run(mb_path=args.mb_path, src_root=args.src_root, mode=mode,
+            cochange=args.cochange, questions=args.questions, docs=args.docs)
+    except FileNotFoundError as e:
+        print(f"[error] {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
